@@ -1,5 +1,6 @@
 #include "net_sdk/TcpServer.h"
 #include "net_sdk/Logger.h"
+#include "net_sdk/NetStats.h"
 #include "libhv/hloop.h"
 #include <cstring>
 #include <thread>
@@ -22,6 +23,7 @@ struct TcpServer::State {
     TcpServerConfig config;
     std::atomic<bool> running{false};
     TcpMessageCallback messageCallback;
+    TcpServerMessageCallback messageCallbackEx;   ///< 带 connId 的推荐回调，优先于 messageCallback
     TcpConnectionCallback connectionCallback;
     TcpConnectionCallback disconnectionCallback;
     TcpErrorCallback errorCallback;
@@ -37,6 +39,7 @@ struct TcpServer::State {
     std::unique_ptr<std::thread> ownThread;     // acceptor 线程
     std::vector<std::unique_ptr<std::thread>> workerThreads;
     std::atomic<size_t> nextWorker{0};
+    int maxFrameBytesOverride = -1;   ///< -1 = 未设置（沿用 config）；受 cbMutex 保护
 
     std::mutex cbMutex;
     std::mutex opMutex;
@@ -54,6 +57,19 @@ struct TcpServer::State {
     }
     TcpConnectionCallback getDiscCb() {
         std::lock_guard<std::mutex> lk(cbMutex); return disconnectionCallback;
+    }
+    TcpServerMessageCallback getMessageCbEx() {
+        std::lock_guard<std::mutex> lk(cbMutex); return messageCallbackEx;
+    }
+    TcpErrorCallback getErrCb() {
+        std::lock_guard<std::mutex> lk(cbMutex); return errorCallback;
+    }
+    int maxFrameBytes() {
+        std::lock_guard<std::mutex> lk(cbMutex);
+        return maxFrameBytesOverride >= 0 ? maxFrameBytesOverride : config.maxFrameBytes;
+    }
+    int maxConnections() {
+        std::lock_guard<std::mutex> lk(cbMutex); return config.maxConnections;
     }
 
     bool alive() const {
@@ -93,6 +109,18 @@ struct TcpServer::State {
             std::vector<std::string> frames;
             if (dec) {
                 ctx->recvBuffer.append(static_cast<char*>(buf), static_cast<size_t>(readbytes));
+                // 半包累积必须有上限：否则对端持续发送不带分隔符的字节会把内存撑爆。
+                const int limit = s->maxFrameBytes();
+                if (limit > 0 && static_cast<int>(ctx->recvBuffer.size()) > limit) {
+                    const int cid = ctx->connId;
+                    NET_LOG_ERROR("TcpServer", "Frame/recv buffer exceeds limit (" +
+                                  std::to_string(limit) + "), closing connId=" + std::to_string(cid));
+                    auto ecb = s->getErrCb();
+                    if (ecb) ecb(cid, NetErrorCode::FrameTooLarge, "frame exceeds maxFrameBytes");
+                    // 关闭后 ctx 将在 close 回调中被摘除，此后不可再访问 ctx。
+                    hio_close(c);
+                    return;
+                }
                 std::string frame;
                 try {
                     while (dec(ctx->recvBuffer, frame)) {
@@ -106,6 +134,17 @@ struct TcpServer::State {
             } else {
                 frames.emplace_back(static_cast<char*>(buf), static_cast<size_t>(readbytes));
             }
+            NetStats::instance().tcpBytesReceived.fetch_add(static_cast<size_t>(readbytes));
+            NetStats::instance().tcpFramesReceived.fetch_add(frames.size());
+            auto cbEx = s->getMessageCbEx();
+            if (cbEx) {
+                const int cid = ctx->connId;
+                for (const auto& f : frames) {
+                    try { cbEx(cid, f); }
+                    catch (...) { NET_LOG_ERROR("TcpServer", "message callback threw an exception"); }
+                }
+                return;
+            }
             auto cb = s->getMessageCb();
             if (!cb) return;
             for (const auto& f : frames) {
@@ -118,6 +157,7 @@ struct TcpServer::State {
             if (!ctx || !ctx->state) return;
             auto* s = static_cast<State*>(ctx->state);
             int cid = ctx->connId;
+            NetStats::instance().tcpDisconnected.fetch_add(1);
             // 先摘除 map 节点（此后 ctx 失效，后续只用已复制的 cid/s）。
             {
                 std::lock_guard<std::mutex> lk(s->connectionsMutex);
@@ -131,6 +171,10 @@ struct TcpServer::State {
         });
         int rt = connReadTimeoutMs();
         if (rt > 0) hio_set_read_timeout(io, rt);
+        // 关键时序：回调必须在「连接已完全就绪（context/超时/读回调都装好）」之后触发，
+        // 业务在连接回调里 send(connId) 才不会写到未挂载 / 未就绪的 io。
+        auto onConn = getConnCb();
+        if (onConn && alive()) onConn(connId);
         hio_read(io);
     }
 
@@ -154,6 +198,16 @@ struct TcpServer::State {
 
     // acceptor loop 线程：分配 connId / 选 worker loop / 分发连接。
     void acceptOnLoop(hio_t* io) {
+        // 连接数上限：超限直接关闭，避免被大量空连接耗尽资源。
+        const int cap = maxConnections();
+        if (cap > 0) {
+            std::lock_guard<std::mutex> lk(connectionsMutex);
+            if (static_cast<int>(connections.size()) >= cap) {
+                NET_LOG_WARN("TcpServer", "Connection limit reached (" + std::to_string(cap) + "), rejecting");
+                hio_close(io);
+                return;
+            }
+        }
         int connId = nextConnId.fetch_add(1);
         void* acceptorLoop = loop;
         void* target = acceptorLoop;
@@ -170,8 +224,9 @@ struct TcpServer::State {
             e.io = io;
         }
         NET_LOG_INFO("TcpServer", "New connection: connId=" + std::to_string(connId));
-        auto cb = getConnCb();
-        if (cb) cb(connId);
+        NetStats::instance().tcpAccepted.fetch_add(1);
+        // 注意：这里不再直接触发 connectionCallback，统一由 setupConnOnLoop 在
+        // 「连接已就绪」后回调（多 worker 模式下即在连接所属 loop 线程执行）。
 
         if (target != acceptorLoop) {
             // one-acceptor-multi-workers：从 acceptor loop 摘下，投递到 worker loop。
@@ -340,7 +395,11 @@ bool TcpServer::send(int connId, const char* data, size_t len) {
             if (it != st->connections.end()) conn = it->second.io;
         }
         if (conn && !hio_is_closed(static_cast<hio_t*>(conn))) {
-            hio_write(static_cast<hio_t*>(conn), copy.data(), (int)copy.size());
+            int ret = hio_write(static_cast<hio_t*>(conn), copy.data(), (int)copy.size());
+            if (ret >= 0) {
+                NetStats::instance().tcpBytesSent.fetch_add(copy.size());
+                NetStats::instance().tcpFrames.fetch_add(1);
+            }
         }
     });
     return true;
@@ -375,18 +434,28 @@ void TcpServer::broadcast(const std::string& data) {
 
 void TcpServer::closeConnection(int connId) {
     auto st = state_;
-    TcpServerConnCtx entry;
+    void* targetLoop = nullptr;
     {
+        // 只取 loop，不清表：连接上下文以「值」存在 map 节点中，hio_context 指向该节点。
+        // 若在这里 erase，close 回调稍后仍会解引用这块已释放内存（UAF）。
+        // 节点统一由 close 回调摘除。
         std::lock_guard<std::mutex> lk(st->connectionsMutex);
         auto it = st->connections.find(connId);
         if (it == st->connections.end()) return;
-        entry = it->second;
-        st->connections.erase(it);
+        targetLoop = it->second.loop;
     }
-    if (!entry.loop) return;
-    // 不提前清空 context：让 close 回调统一负责断开通知。
-    postToLoop(entry.loop, [entry]() {
-        hio_close(static_cast<hio_t*>(entry.io));
+    if (!targetLoop) return;
+    postToLoop(targetLoop, [st, connId]() {
+        // 在该连接所属 loop 内复查存活，避免关闭已失效的 io。
+        void* conn = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(st->connectionsMutex);
+            auto it = st->connections.find(connId);
+            if (it != st->connections.end()) conn = it->second.io;
+        }
+        if (conn && !hio_is_closed(static_cast<hio_t*>(conn))) {
+            hio_close(static_cast<hio_t*>(conn));
+        }
     });
 }
 
@@ -406,6 +475,17 @@ std::vector<int> TcpServer::getConnectionIds() const {
 void TcpServer::setMessageCallback(TcpMessageCallback callback) {
     std::lock_guard<std::mutex> lk(state_->cbMutex);
     state_->messageCallback = std::move(callback);
+}
+
+void TcpServer::setMessageCallbackWithConnId(TcpServerMessageCallback callback) {
+    std::lock_guard<std::mutex> lk(state_->cbMutex);
+    state_->messageCallbackEx = std::move(callback);
+}
+
+void TcpServer::setMaxFrameBytes(int bytes) {
+    std::lock_guard<std::mutex> lk(state_->cbMutex);
+    // 显式设置优先于 start(config) 里的值，避免"先 set 再 start 被覆盖"。
+    state_->maxFrameBytesOverride = bytes >= 0 ? bytes : -1;
 }
 
 void TcpServer::setConnectionCallback(TcpConnectionCallback callback) {

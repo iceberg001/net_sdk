@@ -45,6 +45,7 @@
 #include <mutex>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <exception>
 #include <thread>
 
@@ -200,28 +201,15 @@ public:
     }
 
 private:
+    /**
+     * 所有可变状态放入 shared_ptr<State>：异步 handler 任务捕获的是 State 而非 this，
+     * 即使 CommandRequest 已析构，排队中的任务也不会踩到已释放对象（原先捕获 this 会 UAF）。
+     */
+    struct State;
+    std::shared_ptr<State> state_;
+
     std::string generateRequestId();
     void checkTimeout();
-
-    ThreadPool* threadPool_ = nullptr;
-    MainThreadDispatcher* mainThreadDispatcher_ = nullptr;
-    CallbackPoster callbackPoster_;              ///< v1.3.0：宿主回调投递器
-    mutable std::mutex posterMutex_;
-    std::map<int, std::function<CommandResult(const CommandConfig&)>> handlers_;
-    mutable std::mutex handlersMutex_;
-
-    struct PendingRequest {
-        CommandConfig config;
-        CommandCallback callback;
-        std::chrono::steady_clock::time_point startTime;
-    };
-    std::map<std::string, PendingRequest> pendingRequests_;
-    mutable std::mutex pendingMutex_;
-    std::atomic<int> requestCounter_{0};
-
-    void timeoutLoop();                        ///< 后台超时检测线程
-    std::unique_ptr<std::thread> timeoutThread_;
-    std::atomic<bool> timeoutRunning_{false};
 };
 
 } // namespace net_sdk

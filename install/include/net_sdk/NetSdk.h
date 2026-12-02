@@ -78,6 +78,7 @@
 #include "HttpClient.h"
 #include "TcpClient.h"
 #include "TcpServer.h"
+#include "NetStats.h"
 
 namespace net_sdk {
 
@@ -118,6 +119,12 @@ public:
 
     /// 当前是否已初始化
     bool isInitialized() const;
+
+    /// 运行指标快照（连接数/收发字节/HTTP 成功率/超时/背压拒绝等）
+    NetStatsSnapshot getStats() const;
+
+    /// 清零运行指标（通常在压测开始前调用）
+    void resetStats();
 
     /// 获取线程池
     ThreadPool& getThreadPool();

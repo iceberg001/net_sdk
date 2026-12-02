@@ -2,6 +2,7 @@
 #include "net_sdk/ThreadPool_impl.h"
 #include "net_sdk/Logger.h"
 #include "net_sdk/MainThreadDispatcher.h"
+#include "net_sdk/NetStats.h"
 #include "libhv/http_client.h"
 #include "libhv/HttpMessage.h"
 #include "libhv/hssl.h"
@@ -12,7 +13,12 @@
 #include <thread>
 #include <condition_variable>
 #include <chrono>
+#include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 #include <filesystem>
 
@@ -29,7 +35,78 @@ NetResult makeErrorResult(NetErrorCode code, const std::string& message) {
     r.message = message;
     return r;
 }
+
+/// 进程级默认 SSL 上下文：只在第一次 HTTPS 请求前初始化一次。
+/// 安全默认 = 校验对端证书（系统 CA），避免默认被中间人攻击。
+std::atomic<bool> g_sslInited{false};
+std::mutex g_sslMutex;
+
+bool ensureDefaultSslContext() {
+#ifdef NET_SDK_HAS_SSL
+    if (g_sslInited.load()) return true;
+    std::lock_guard<std::mutex> lk(g_sslMutex);
+    if (g_sslInited.load()) return true;
+    hssl_ctx_init_param_t param{};
+    param.endpoint = HSSL_CLIENT;
+    param.verify_peer = 1;
+    hssl_ctx_t ctx = hssl_ctx_init(&param);
+    if (!ctx) {
+        NET_LOG_ERROR("HttpClient", "Failed to init default SSL_CTX (verification ON)");
+        return false;
+    }
+    g_sslInited.store(true);
+    NET_LOG_INFO("HttpClient", "Default HTTPS context ready: peer verification ON");
+    return true;
+#else
+    return false;
+#endif
+}
+
+/// 把 libhv 的错误码翻译成 SDK 语义化错误码（此前一律塌缩成 ConnectFailed）。
+NetErrorCode mapHttpError(int ret) {
+    const char* msg = http_client_strerror(ret);
+    std::string text = msg ? msg : "";
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (text.find("resolv") != std::string::npos || text.find("dns") != std::string::npos ||
+        text.find("getaddrinfo") != std::string::npos || text.find("name") != std::string::npos) {
+        return NetErrorCode::DnsResolveFailed;
+    }
+    if (text.find("ssl") != std::string::npos || text.find("tls") != std::string::npos ||
+        text.find("handshake") != std::string::npos || text.find("certificate") != std::string::npos) {
+        return NetErrorCode::SslHandshakeFailed;
+    }
+    if (text.find("timeout") != std::string::npos || text.find("timed out") != std::string::npos) {
+        return NetErrorCode::Timeout;
+    }
+    if (text.find("connect") != std::string::npos) {
+        return NetErrorCode::ConnectFailed;
+    }
+    return ret == 0 ? NetErrorCode::Ok : NetErrorCode::ConnectFailed;
+}
+
+bool isIdempotentMethod(const std::string& m) {
+    return m == "GET" || m == "HEAD" || m == "OPTIONS" || m == "PUT" || m == "DELETE";
+}
+
+bool isRetryableError(NetErrorCode c) {
+    return c == NetErrorCode::ConnectFailed || c == NetErrorCode::ConnectTimeout ||
+           c == NetErrorCode::DnsResolveFailed || c == NetErrorCode::Timeout ||
+           c == NetErrorCode::ConnectionClosed || c == NetErrorCode::SendFailed;
+}
 } // anonymous namespace
+
+/// 流式下载落盘上下文：body_cb 直接写盘，响应体不会整包驻留内存。
+struct HttpClient::DownloadSink {
+    FILE* fp = nullptr;
+    std::shared_ptr<std::atomic<bool>> canceled;
+    std::shared_ptr<std::atomic<int64_t>> downloaded;
+    std::shared_ptr<std::atomic<int64_t>> total;
+    std::function<void(int64_t, int64_t)> progress;   // 已在宿主线程投递器内
+    long long lastReportMs = 0;
+    bool wroteAny = false;
+    bool skipBody = false;   // 4xx/5xx：不把错误页写进目标文件
+};
 
 // ============================================================================
 //  HttpImpl：连接池 + 在途请求表 + 超时 watchdog
@@ -42,7 +119,7 @@ struct HttpClient::HttpImpl {
     struct Slot {
         void* ctx = nullptr;
         void (*destroy)(void*) = nullptr;
-        std::mutex mutex;
+        std::timed_mutex mutex;   // 带超时的槽锁：全部忙碌时不会无限排队
         std::string lastScheme;   // 规避 libhv 1.2.4 跨 scheme 复用 keepalive 崩溃
 
         ~Slot() {
@@ -61,8 +138,12 @@ struct HttpClient::HttpImpl {
         bool onWorkerThread = false;   // v1.3.0：工作线程直调（模板方法在此完成解析）
         std::atomic<bool> done{false};
         std::chrono::steady_clock::time_point deadline;
+        /// 下载请求的取消标记（非下载请求为空）；cancel() 置位后由下载线程清理半成品再回调。
+        std::shared_ptr<std::atomic<bool>> downloadCanceled;
+        DownloadCallback downloadCallback;   // 仅下载请求使用
 
         void deliver(const NetResult& r);
+        void deliverDownload(const DownloadResult& r);
     };
 
     // ---- 配置：只在初始化/调整时写入，请求路径只读几个标量 ----
@@ -87,6 +168,8 @@ struct HttpClient::HttpImpl {
     std::unordered_map<uint64_t, std::shared_ptr<Pending>> pendings;
     std::unordered_map<std::string, std::shared_ptr<Pending>> latestByKey;
     std::atomic<uint64_t> nextId{1};
+    std::atomic<int> pendingCount{0};
+    std::atomic<int> maxPendingRequests{512};   // 背压上限：超过即 QueueFull
 
     // ---- 请求级超时 watchdog ----
     std::mutex wdMutex;
@@ -135,9 +218,18 @@ struct HttpClient::HttpImpl {
             for (auto& kv : pendings) rest.push_back(kv.second);
             pendings.clear();
             latestByKey.clear();
+            pendingCount.store(0);
         }
         for (auto& p : rest) {
-            p->deliver(makeErrorResult(NetErrorCode::ConnectionClosed, "HttpClient destroyed"));
+            if (p->downloadCanceled) p->downloadCanceled->store(true);
+            if (p->downloadCallback) {
+                DownloadResult d;
+                d.code = NetErrorCode::ConnectionClosed;
+                d.message = "HttpClient destroyed";
+                p->deliverDownload(d);
+            } else {
+                p->deliver(makeErrorResult(NetErrorCode::ConnectionClosed, "HttpClient destroyed"));
+            }
         }
     }
 
@@ -170,7 +262,9 @@ struct HttpClient::HttpImpl {
     /// 请求结束（成功/超时/被取代/取消）后清理在途表，幂等
     void finish(const std::shared_ptr<Pending>& p) {
         std::lock_guard<std::mutex> lk(pendingMutex);
-        pendings.erase(p->id);
+        if (pendings.erase(p->id) > 0) {
+            pendingCount.fetch_sub(1);
+        }
         if (!p->key.empty()) {
             auto it = latestByKey.find(p->key);
             if (it != latestByKey.end() && it->second == p) {
@@ -219,6 +313,7 @@ struct HttpClient::HttpImpl {
                 lk.unlock();
                 for (auto& p : expired) {
                     finish(p);
+                    NetStats::instance().httpTimeouts.fetch_add(1);
                     p->deliver(makeErrorResult(NetErrorCode::Timeout,
                                                "Request timed out (SDK watchdog)"));
                 }
@@ -242,6 +337,17 @@ void HttpClient::HttpImpl::Pending::deliver(const NetResult& r) {
     // 3) 旧行为：dispatcher 泵线程；
     // 4) 都没有：就地执行（工作线程）。
     if (onWorkerThread) { task(); return; }
+    if (poster) { poster(std::move(task)); return; }
+    if (dispatcher) { dispatcher->post(task); return; }
+    task();
+}
+
+void HttpClient::HttpImpl::Pending::deliverDownload(const DownloadResult& r) {
+    if (done.exchange(true)) return;
+    if (!downloadCallback) return;
+    DownloadResult copy = r;
+    auto cb = downloadCallback;
+    std::function<void()> task = [cb, copy]() { cb(copy); };
     if (poster) { poster(std::move(task)); return; }
     if (dispatcher) { dispatcher->post(task); return; }
     task();
@@ -351,12 +457,19 @@ void HttpClient::configureSsl(bool verify, const std::string& caFile, const std:
     }
     NET_LOG_INFO("HttpClient", std::string("SSL configured: verify=") + (verify ? "true" : "false") +
                   " caFile=" + (caFile.empty() ? "<system>" : caFile));
+    g_sslInited.store(true);   // 用户显式配置优先，后续请求不再自动覆盖
+    if (!verify) {
+        NET_LOG_WARN("HttpClient",
+                     "SECURITY: TLS peer verification is DISABLED; only use this on trusted intranets");
+    }
 #else
     (void)verify; (void)caFile; (void)caPath;
 #endif
 }
 
-NetResult HttpClient::requestImpl(HttpImpl& impl, const HttpRequestConfig& config) {
+NetResult HttpClient::requestImpl(HttpImpl& impl, const HttpRequestConfig& config,
+                                  DownloadSink* sink) {
+    NetStats::instance().httpRequests.fetch_add(1);
     if (!impl.alive.load()) {
         return makeErrorResult(NetErrorCode::ConnectionClosed, "HttpClient not available");
     }
@@ -383,15 +496,21 @@ NetResult HttpClient::requestImpl(HttpImpl& impl, const HttpRequestConfig& confi
         return makeErrorResult(NetErrorCode::UnknownError,
                                "HTTPS not supported: linked libhv has no SSL backend");
     }
+    // 安全默认：首次 HTTPS 请求前自动装好「校验证书链」的 SSL_CTX，绝不静默跳过校验。
+    if (isHttps && !ensureDefaultSslContext()) {
+        return makeErrorResult(NetErrorCode::SslHandshakeFailed,
+                               "SSL context init failed (default peer verification)");
+    }
 
-    // 选槽：优先 try_lock 抢占空闲槽，实现真正并发；全部忙碌时才排队等其中一个，
-    // 从而把并发量限制在 setConcurrency 设定值，避免无限建连。
+    const int timeoutMs = config.timeoutMs > 0 ? config.timeoutMs : defaultTimeout;
+
+    // 选槽：优先 try_lock 抢占空闲槽，实现真正并发；全部忙碌时在超时预算内排队。
     HttpImpl::Slot* slot = nullptr;
-    std::unique_lock<std::mutex> slotLock;
+    std::unique_lock<std::timed_mutex> slotLock;
     for (size_t k = 0; k < slotCount; ++k) {
         const size_t idx = impl.nextSlot.fetch_add(1) % slotCount;
         HttpImpl::Slot* candidate = impl.slots[idx].get();
-        std::unique_lock<std::mutex> tmp(candidate->mutex, std::try_to_lock);
+        std::unique_lock<std::timed_mutex> tmp(candidate->mutex, std::try_to_lock);
         if (tmp.owns_lock()) {
             slot = candidate;
             slotLock = std::move(tmp);
@@ -401,7 +520,16 @@ NetResult HttpClient::requestImpl(HttpImpl& impl, const HttpRequestConfig& confi
     if (!slot) {
         const size_t idx = impl.nextSlot.fetch_add(1) % slotCount;
         slot = impl.slots[idx].get();
-        slotLock = std::unique_lock<std::mutex>(slot->mutex);  // 阻塞等待空闲槽
+        // 全部连接槽都在忙：只等请求预算内的时间，避免工作线程被无限占用。
+        if (timeoutMs > 0) {
+            if (!slot->mutex.try_lock_for(std::chrono::milliseconds(timeoutMs))) {
+                return makeErrorResult(NetErrorCode::Timeout,
+                                       "No idle HTTP connection slot within timeout");
+            }
+        } else {
+            slot->mutex.lock();
+        }
+        slotLock = std::unique_lock<std::timed_mutex>(slot->mutex, std::adopt_lock);
     }
 
     if (!slot->ctx || !impl.alive.load()) {
@@ -420,7 +548,6 @@ NetResult HttpClient::requestImpl(HttpImpl& impl, const HttpRequestConfig& confi
     req.method = http_method_enum(config.method.c_str());
     req.url = config.url;
     // libhv 的 timeout 以秒计；向上取整避免 <1000ms 的超时被整除成 0（0 表示无限等待）。
-    const int timeoutMs = config.timeoutMs > 0 ? config.timeoutMs : defaultTimeout;
     req.timeout = timeoutMs > 0 ? (timeoutMs + 999) / 1000 : 0;
     req.redirect = config.followRedirect ? 1 : 0;
 
@@ -435,23 +562,72 @@ NetResult HttpClient::requestImpl(HttpImpl& impl, const HttpRequestConfig& confi
     }
 
     HttpResponse resp;
+
+    // ---- 流式落盘模式：body_cb 按块写盘，内存占用与文件大小无关 ----
+    if (sink) {
+        HttpResponse* respPtr = &resp;
+        resp.head_cb = [respPtr, sink](const http_headers& headers) {
+            auto it = headers.find("Content-Length");
+            if (it != headers.end()) {
+                long long len = std::atoll(it->second.c_str());
+                if (len > 0) sink->total->store(len);
+            }
+            if (respPtr->status_code >= 400) sink->skipBody = true;
+        };
+        resp.body_cb = [sink](const char* data, size_t size) {
+            if (!sink->fp || !size) return;
+            if (sink->canceled && sink->canceled->load()) return;   // 已取消：丢弃后续数据
+            if (sink->skipBody) return;
+            if (fwrite(data, 1, size, sink->fp) != size) {
+                sink->skipBody = true;   // 磁盘写失败：停止继续写，交由上层判定
+                return;
+            }
+            sink->wroteAny = true;
+            NetStats::instance().httpBytesReceived.fetch_add(size);
+            const long long got = sink->downloaded->fetch_add(static_cast<long long>(size))
+                                  + static_cast<long long>(size);
+            if (sink->progress) {
+                const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                if (now - sink->lastReportMs >= 200) {
+                    sink->lastReportMs = now;
+                    sink->progress(got, sink->total->load());
+                }
+            }
+        };
+    }
+
     const int ret = client->send(&req, &resp);
     if (ret != 0) {
-        NET_LOG_ERROR("HttpClient", "Request failed: " + std::to_string(ret));
-        return makeErrorResult(NetErrorCode::ConnectFailed,
-                               "Request failed: " + std::to_string(ret));
+        const NetErrorCode code = mapHttpError(ret);
+        NetStats::instance().httpFailed.fetch_add(1);
+        if (code == NetErrorCode::Timeout) NetStats::instance().httpTimeouts.fetch_add(1);
+        const std::string msg = std::string("Request failed: ") +
+                                (http_client_strerror(ret) ? http_client_strerror(ret) : "") +
+                                " (" + std::to_string(ret) + ")";
+        NET_LOG_ERROR("HttpClient", msg + " url=" + config.url);
+        return makeErrorResult(code, msg);
     }
 
     NetResult result;
     result.statusCode = resp.status_code;
     result.body = resp.body;
     result.code = NetErrorCode::Ok;
+    if (!sink) NetStats::instance().httpBytesReceived.fetch_add(resp.body.size());
     for (const auto& [key, value] : resp.headers) {
         result.headers[key] = value;
     }
     if (resp.status_code >= 400) {
-        result.code = NetErrorCode::UnknownError;
+        result.code = NetErrorCode::HttpStatusError;
         result.message = "HTTP error: " + std::to_string(resp.status_code);
+    } else if (config.maxResponseBytes > 0 &&
+               static_cast<long long>(resp.body.size()) > config.maxResponseBytes) {
+        // 保护调用方内存：超过上限直接判失败（流式下载不受此限制）。
+        result.code = NetErrorCode::FrameTooLarge;
+        result.message = "Response body exceeds maxResponseBytes (" +
+                         std::to_string(resp.body.size()) + " > " +
+                         std::to_string(config.maxResponseBytes) + ")";
+        result.body.clear();
     }
 
     NET_LOG_DEBUG("HttpClient", "Request completed: " + config.url +
@@ -482,6 +658,22 @@ uint64_t HttpClient::doRequestAsync(const HttpRequestConfig& config, NetCallback
     }
     impl->ensureSlots();
 
+    // 背压：在途请求超过上限时立即拒绝并回调，避免无界排队把内存/线程池压垮。
+    const int maxPending = impl->maxPendingRequests.load();
+    if (maxPending > 0 && impl->pendingCount.load() >= maxPending) {
+        NetStats::instance().rejected.fetch_add(1);
+        auto r = makeErrorResult(NetErrorCode::QueueFull,
+                                 "Too many in-flight requests (" + std::to_string(maxPending) + ")");
+        NET_LOG_WARN("HttpClient", r.message);
+        if (callback) {
+            auto post = makePosterFn();
+            std::function<void()> task = [cb = std::move(callback), r]() { cb(r); };
+            if (post) post(std::move(task));
+            else task();
+        }
+        return 0;
+    }
+
     int defaultTimeout = 30000;
     {
         std::lock_guard<std::mutex> lock(impl->configMutex);
@@ -504,6 +696,7 @@ uint64_t HttpClient::doRequestAsync(const HttpRequestConfig& config, NetCallback
     {
         std::lock_guard<std::mutex> lock(impl->pendingMutex);
         impl->pendings[pending->id] = pending;
+        impl->pendingCount.fetch_add(1);
         if (!key.empty()) {
             auto it = impl->latestByKey.find(key);
             if (it != impl->latestByKey.end()) {
@@ -522,14 +715,40 @@ uint64_t HttpClient::doRequestAsync(const HttpRequestConfig& config, NetCallback
 
     // 捕获 impl（shared_ptr）而非 this：HttpClient 析构后在途任务仍安全。
     auto task = [impl, pending, config]() {
-        NetResult result = requestImpl(*impl, config);
+        const int maxAttempts =
+            (config.retryCount > 0 && isIdempotentMethod(config.method)) ? config.retryCount + 1 : 1;
+        int backoffMs = config.retryBackoffMs > 0 ? config.retryBackoffMs : 200;
+        NetResult result;
+        for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+            if (pending->done.load()) return;   // 已超时/取消/被取代：不必再发
+            result = requestImpl(*impl, config);
+            if (result.ok() || result.code == NetErrorCode::HttpStatusError) break;
+            if (attempt + 1 >= maxAttempts || !isRetryableError(result.code)) break;
+            NET_LOG_WARN("HttpClient", "Retry " + std::to_string(attempt + 1) + "/" +
+                         std::to_string(maxAttempts - 1) + " in " + std::to_string(backoffMs) +
+                         "ms after: " + result.message);
+            // 退避期间保持可取消：分片睡眠并检查 done
+            for (int waited = 0; waited < backoffMs; waited += 50) {
+                if (pending->done.load()) return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            backoffMs = (std::min)(backoffMs * 2, 5000);
+        }
         impl->finish(pending);
-        pending->deliver(result);  // 若已超时/被取代，这里自动跳过
+        pending->deliver(result);   // 若已超时/被取代/取消，这里自动跳过
     };
 
     if (threadPool_) {
-        threadPool_->submitVoid(task);
+        if (!threadPool_->submitVoid(task)) {
+            // 线程池队列已满：按背压语义立即失败，绝不把异常抛给调用方。
+            NetStats::instance().rejected.fetch_add(1);
+            impl->finish(pending);
+            pending->deliver(makeErrorResult(NetErrorCode::QueueFull,
+                                             "Thread pool queue is full"));
+            return 0;
+        }
     } else {
+        // 未注入线程池：只能就地执行（会阻塞调用线程），文档中已说明。
         task();
     }
     return pending->id;
@@ -553,6 +772,13 @@ bool HttpClient::cancel(uint64_t requestId) {
         if (it == impl_->pendings.end()) return false;
         p = it->second;
     }
+    // 下载请求：置取消标记，由下载线程停止写盘、删除半成品后回调 Canceled
+    //（立即回调会让用户看到“已取消”但磁盘上仍有半截文件）。
+    if (p->downloadCanceled) {
+        p->downloadCanceled->store(true);
+        return true;
+    }
+    // 普通请求为协同取消：阻止回调并标记，工作线程会在本次网络返回后退出。
     impl_->finish(p);
     p->deliver(makeErrorResult(NetErrorCode::Canceled, "Request canceled"));
     return true;
@@ -565,10 +791,20 @@ void HttpClient::cancelAll() {
         for (auto& kv : impl_->pendings) rest.push_back(kv.second);
         impl_->pendings.clear();
         impl_->latestByKey.clear();
+        impl_->pendingCount.store(0);
     }
     for (auto& p : rest) {
+        if (p->downloadCanceled) p->downloadCanceled->store(true);
         p->deliver(makeErrorResult(NetErrorCode::Canceled, "Request canceled"));
     }
+}
+
+void HttpClient::setMaxPendingRequests(int n) {
+    impl_->maxPendingRequests.store(n > 0 ? n : 512);
+}
+
+int HttpClient::getPendingRequestCount() const {
+    return impl_->pendingCount.load();
 }
 
 NetResult HttpClient::getSync(const std::string& url) {
@@ -643,20 +879,37 @@ void HttpClient::downloadFile(const std::string& url, const std::string& savePat
         HttpRequestConfig config;
         config.url = url;
         config.method = "GET";
-        NetResult result = requestImpl(*impl, config);
-        if (result.ok() && !result.body.empty()) {
-            FILE* fp = fopen(savePath.c_str(), "wb");
-            if (fp) {
-                fwrite(result.body.data(), 1, result.body.size(), fp);
-                fclose(fp);
-                result.message = "Downloaded to " + savePath;
-                NET_LOG_INFO("HttpClient", result.message);
-            } else {
-                result.code = NetErrorCode::UnknownError;
-                result.message = "Failed to save file: " + savePath;
-                NET_LOG_ERROR("HttpClient", result.message);
+
+        DownloadSink sink;
+        sink.canceled = std::make_shared<std::atomic<bool>>(false);
+        sink.downloaded = std::make_shared<std::atomic<int64_t>>(0);
+        sink.total = std::make_shared<std::atomic<int64_t>>(0);
+
+        NetResult result;
+        FILE* fp = fopen(savePath.c_str(), "wb");
+        if (!fp) {
+            result = makeErrorResult(NetErrorCode::UnknownError,
+                                     "Failed to save file: " + savePath);
+            NET_LOG_ERROR("HttpClient", result.message);
+        } else {
+            sink.fp = fp;
+            result = requestImpl(*impl, config, &sink);   // 流式写盘，内存与文件大小无关
+            fclose(fp);
+            sink.fp = nullptr;
+            if (result.ok() && !sink.wroteAny) {
+                result.code = NetErrorCode::ProtocolError;
+                result.message = "Downloaded content is empty";
             }
+            if (!result.ok() || !sink.wroteAny) {
+                std::remove(savePath.c_str());   // 失败/空内容不留半成品
+            } else {
+                result.message = "Downloaded " + std::to_string(sink.downloaded->load()) +
+                                 " bytes to " + savePath;
+                NET_LOG_INFO("HttpClient", result.message);
+            }
+            result.body.clear();   // 流式模式不保留响应体
         }
+
         if (!callback) return;
         std::function<void()> deliver = [callback, result]() { callback(result); };
         if (post) post(std::move(deliver));
@@ -664,7 +917,12 @@ void HttpClient::downloadFile(const std::string& url, const std::string& savePat
     };
 
     if (threadPool_) {
-        threadPool_->submitVoid(task);
+        if (!threadPool_->submitVoid(task)) {
+            NetResult r = makeErrorResult(NetErrorCode::QueueFull, "Thread pool queue is full");
+            std::function<void()> deliver = [callback, r]() { if (callback) callback(r); };
+            if (post) post(std::move(deliver));
+            else deliver();
+        }
     } else {
         task();
     }
@@ -710,97 +968,105 @@ uint64_t HttpClient::downloadAsync(const DownloadConfig& config,
         return 0;
     }
 
-    uint64_t downloadId = impl->nextId.fetch_add(1);
+    // 下载请求同样登记到在途表：cancel(id) 能真正中止它（置标记 -> 停止写盘 -> 删除半成品）。
+    auto canceled = std::make_shared<std::atomic<bool>>(false);
+    auto downloaded = std::make_shared<std::atomic<int64_t>>(0);
+    auto total = std::make_shared<std::atomic<int64_t>>(0);
 
+    auto pending = std::make_shared<HttpImpl::Pending>();
+    pending->id = impl->nextId.fetch_add(1);
+    pending->callback = nullptr;
+    pending->downloadCallback = callback;
+    pending->poster = impl->getCallbackPoster();
+    pending->dispatcher = dispatcher_;
+    pending->downloadCanceled = canceled;
+    {
+        std::lock_guard<std::mutex> lock(impl->pendingMutex);
+        impl->pendings[pending->id] = pending;
+        impl->pendingCount.fetch_add(1);
+    }
+
+    const uint64_t downloadId = pending->id;
     impl->ensureSlots();
 
-    auto task = [impl, post, config, savePathStr, callback, progress, downloadId]() {
+    auto task = [impl, pending, config, savePathStr, progress, canceled, downloaded, total, post]() {
+        DownloadResult dlResult;
+        dlResult.url = config.url;
+        dlResult.filePath = savePathStr;
+
+        FILE* fp = fopen(savePathStr.c_str(), "wb");
+        if (!fp) {
+            dlResult.code = NetErrorCode::UnknownError;
+            dlResult.message = "Failed to save file: " + savePathStr;
+            NET_LOG_ERROR("HttpClient", dlResult.message);
+            impl->finish(pending);
+            pending->deliverDownload(dlResult);
+            return;
+        }
+
         HttpRequestConfig reqConfig;
         reqConfig.url = config.url;
         reqConfig.method = "GET";
         reqConfig.headers = config.headers;
         if (config.timeoutMs > 0) reqConfig.timeoutMs = config.timeoutMs;
 
-        NetResult netResult = requestImpl(*impl, reqConfig);
+        DownloadSink sink;
+        sink.fp = fp;
+        sink.canceled = canceled;
+        sink.downloaded = downloaded;
+        sink.total = total;
+        sink.progress = [post, progress](int64_t got, int64_t tot) {
+            if (!progress) return;
+            auto prog = progress;
+            std::function<void()> t = [prog, got, tot]() { prog(got, tot); };
+            if (post) post(std::move(t));
+            else t();
+        };
 
-        DownloadResult dlResult;
-        dlResult.url = config.url;
-        dlResult.filePath = savePathStr;
+        NetResult netResult = requestImpl(*impl, reqConfig, &sink);
+        fclose(fp);
+        sink.fp = nullptr;
 
-        if (!netResult.ok()) {
+        const bool wasCanceled = canceled->load();
+        if (wasCanceled) {
+            std::remove(savePathStr.c_str());   // 取消：删除半成品文件
+            dlResult.code = NetErrorCode::Canceled;
+            dlResult.message = "Download canceled";
+            NET_LOG_INFO("HttpClient", dlResult.message + ": " + savePathStr);
+        } else if (!netResult.ok()) {
+            std::remove(savePathStr.c_str());
             dlResult.code = netResult.code;
             dlResult.message = netResult.message;
-        } else if (netResult.body.empty()) {
-            dlResult.code = NetErrorCode::UnknownError;
+        } else if (!sink.wroteAny) {
+            std::remove(savePathStr.c_str());
+            dlResult.code = NetErrorCode::ProtocolError;
             dlResult.message = "Downloaded content is empty";
         } else {
-            dlResult.totalBytes = static_cast<int64_t>(netResult.body.size());
-
+            const int64_t bytes = downloaded->load();
+            dlResult.totalBytes = bytes;
+            dlResult.downloadedBytes = bytes;
+            dlResult.message = "Downloaded to " + savePathStr;
+            NetStats::instance().downloads.fetch_add(1);
+            NetStats::instance().downloadBytes.fetch_add(static_cast<uint64_t>(bytes));
+            NET_LOG_INFO("HttpClient", dlResult.message + " (" + std::to_string(bytes) + " bytes)");
             if (progress) {
-                auto prog = progress;
-                int64_t total = dlResult.totalBytes;
-                std::function<void()> progTask = [prog, total]() { prog(0, total); };
-                if (post) post(std::move(progTask));
-                else progTask();
-            }
-
-            FILE* fp = fopen(savePathStr.c_str(), "wb");
-            if (fp) {
-                const size_t chunkSize = 65536;
-                const size_t totalSize = netResult.body.size();
-                size_t written = 0;
-                auto lastReport = std::chrono::steady_clock::now();
-
-                while (written < totalSize) {
-                    size_t toWrite = (std::min)(chunkSize, totalSize - written);
-                    fwrite(netResult.body.data() + written, 1, toWrite, fp);
-                    written += toWrite;
-
-                    auto now = std::chrono::steady_clock::now();
-                    if (progress && now - lastReport >= std::chrono::seconds(1)) {
-                        auto prog = progress;
-                        int64_t downloaded = static_cast<int64_t>(written);
-                        int64_t total = static_cast<int64_t>(totalSize);
-                        std::function<void()> progTask = [prog, downloaded, total]() {
-                            prog(downloaded, total);
-                        };
-                        if (post) post(std::move(progTask));
-                        else progTask();
-                        lastReport = now;
-                    }
-                }
-
-                fclose(fp);
-                dlResult.downloadedBytes = static_cast<int64_t>(totalSize);
-                dlResult.message = "Downloaded to " + savePathStr;
-                NET_LOG_INFO("HttpClient", dlResult.message);
-
-                if (progress) {
-                    auto prog = progress;
-                    int64_t downloaded = static_cast<int64_t>(totalSize);
-                    int64_t total = static_cast<int64_t>(totalSize);
-                    std::function<void()> progTask = [prog, downloaded, total]() {
-                        prog(downloaded, total);
-                    };
-                    if (post) post(std::move(progTask));
-                    else progTask();
-                }
-            } else {
-                dlResult.code = NetErrorCode::UnknownError;
-                dlResult.message = "Failed to save file: " + savePathStr;
-                NET_LOG_ERROR("HttpClient", dlResult.message);
+                sink.progress(bytes, bytes);   // 收尾 100%
             }
         }
 
-        if (callback) {
-            std::function<void()> task = [callback, dlResult]() { callback(dlResult); };
-            if (post) post(std::move(task));
-            else task();
-        }
+        impl->finish(pending);
+        pending->deliverDownload(dlResult);   // 已被 cancelAll/析构提前回调时自动跳过
     };
 
     if (threadPool_) {
-        threadPool_->submitVoid(task);
+        if (!threadPool_->submitVoid(task)) {
+            NetStats::instance().rejected.fetch_add(1);
+            impl->finish(pending);
+            pending->deliverDownload(DownloadResult{NetErrorCode::QueueFull,
+                                                    "Thread pool queue is full",
+                                                    config.url, savePathStr, 0, 0});
+            return 0;
+        }
     } else {
         task();
     }

@@ -41,7 +41,7 @@
  * @endcode
  *
  * @author NetSDK Team
- * @version 1.3.0
+ * @version 1.4.0
  * @date 2026-11-19
  */
 
@@ -116,13 +116,21 @@ public:
     /// 获取当前并发连接上限
     int getConcurrency() const;
 
+    /// 设置异步在途请求上限（背压阈值，默认 512）；超过后新请求立即以 QueueFull 回调
+    void setMaxPendingRequests(int n);
+
+    /// 当前在途异步请求数
+    int getPendingRequestCount() const;
+
     /**
      * @brief 配置 SSL/TLS
      *
-     * 随 SDK 发布的 libhv 已启用 OpenSSL，HTTPS 开箱可用：
-     * 未调用本方法时，首次 HTTPS 请求会自动创建一个不校验对端证书的 SSL_CTX。
-     * 若需校验证书（生产环境推荐），请在首次 HTTPS 请求之前调用本方法，
-     * verify=true 时启用对端证书校验，可用 caFile/caPath 指定自签 CA。
+     * 随 SDK 发布的 libhv 已启用 OpenSSL，HTTPS 开箱可用。
+     * 默认安全策略：未显式调用本方法时，首次 HTTPS 请求会自动创建
+     * 「校验对端证书链」的 SSL_CTX（验证系统 CA），校验失败直接返回
+     * SslHandshakeFailed，不会静默降级。
+     * 若使用自签 CA，传入 caFile/caPath；若确实要关闭校验（仅限内网调试，
+     * 会记录一条安全告警），传 verify=false。
      *
      * 注意：底层 SSL_CTX 是进程级全局对象，多次调用以最后一次为准。
      */
@@ -255,8 +263,10 @@ private:
     // 异步任务持有 shared_ptr<HttpImpl> 而非捕获 this，因此即使 HttpClient
     // 被析构，在途任务与连接槽也能安全存活到全部完成，杜绝 use-after-free。
     struct HttpImpl;
+    struct DownloadSink;   // 流式下载落盘上下文（定义见 .cpp）
 
-    static NetResult requestImpl(HttpImpl& impl, const HttpRequestConfig& config);
+    static NetResult requestImpl(HttpImpl& impl, const HttpRequestConfig& config,
+                                 DownloadSink* sink = nullptr);
 
     NetResult doRequestSync(const HttpRequestConfig& config);
     // callbackOnWorker=true 时 handler 在工作线程直接执行（供模板方法做解析），

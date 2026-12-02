@@ -115,8 +115,16 @@ public:
     /// 获取所有连接 ID 列表
     std::vector<int> getConnectionIds() const;
 
-    /// 设置消息接收回调
+    /// 设置消息接收回调（不含 connId，仅适合广播/统计类场景）
     void setMessageCallback(TcpMessageCallback callback);
+
+    /**
+     * @brief 设置带 connId 的消息回调（推荐）
+     *
+     * 每条消息都带上来源 connId，可直接 send(connId, ...) 点对点应答。
+     * 设置后优先于 setMessageCallback()。
+     */
+    void setMessageCallbackWithConnId(TcpServerMessageCallback callback);
 
     /// 设置新连接回调
     void setConnectionCallback(TcpConnectionCallback callback);
@@ -140,6 +148,9 @@ public:
 
     /// 便捷：按分隔符分帧（默认 '\\n'，帧内容不含分隔符）
     void setLineFrameMode(char delimiter = '\n');
+
+    /// 运行时调整单帧上限（字节，0 = 不限）；超限连接会被主动断开
+    void setMaxFrameBytes(int bytes);
 
 private:
     struct LifeToken {

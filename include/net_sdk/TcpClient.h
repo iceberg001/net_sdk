@@ -96,7 +96,7 @@ public:
      */
     bool send(const char* data, size_t len);
 
-    /// 设置消息接收回调
+    /// 设置消息接收回调（只收到「未被 sendRequest 通道配对消费」的帧）
     void setMessageCallback(TcpMessageCallback callback);
 
     /// 设置连接状态回调（connId > 0 表示连接成功，connId < 0 表示断开）
@@ -170,6 +170,9 @@ public:
 
     /// 设置在途请求上限（背压）；默认取 TcpClientConfig::maxPendingRequests
     void setMaxPendingRequests(int n);
+
+    /// 运行时调整单帧上限（字节，0 = 不限）；超限会断开连接并回调 FrameTooLarge
+    void setMaxFrameBytes(int bytes);
 
     /**
      * @brief 设置帧解码器（处理 TCP 粘包 / 半包）

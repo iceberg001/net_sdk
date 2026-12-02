@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(net_sdk VERSION 1.3.0 LANGUAGES C CXX)
+project(net_sdk VERSION 1.4.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 
@@ -42,9 +42,12 @@ option(NET_SDK_BUILD_TESTS "Build automated tests" ON)
 # 随 SDK 发布的 libhv 已用 OpenSSL 1.1.1 重新编译（WITH_OPENSSL），默认支持 HTTPS。
 # 关闭此项仅用于回退到 nossl 版 libhv 的特殊场景。
 option(NET_SDK_WITH_SSL "libhv was built with SSL support" ON)
+# 内存安全调试：开启 AddressSanitizer 跑测试（MSVC 下需要 /MD，即 NET_SDK_CRT_DYNAMIC=ON）。
+# 仅用于开发/CI 的 Debug 构建，发布产物不要开。
+option(NET_SDK_SANITIZE "Enable AddressSanitizer (MSVC requires NET_SDK_CRT_DYNAMIC=ON)" OFF)
 
 set(NET_SDK_VERSION_MAJOR 1)
-set(NET_SDK_VERSION_MINOR 3)
+set(NET_SDK_VERSION_MINOR 4)
 set(NET_SDK_VERSION_PATCH 0)
 
 set(THIRDPARTY_DIR ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty)
@@ -70,6 +73,7 @@ set(NET_SDK_PUBLIC_HEADERS
     include/net_sdk/HttpClient.h
     include/net_sdk/TcpClient.h
     include/net_sdk/TcpServer.h
+    include/net_sdk/NetStats.h
     include/net_sdk/NetSdk.h
 )
 
@@ -214,6 +218,28 @@ if(MSVC)
 else()
     target_compile_options(net_sdk PRIVATE -Wall -Wextra -Wno-unused-parameter -g)
     target_compile_definitions(net_sdk PRIVATE SQLITE_THREADSAFE=1)
+endif()
+
+# AddressSanitizer：开发期捕获越界/UAF/重复释放，CI 建议单独跑一轮。
+if(NET_SDK_SANITIZE)
+    if(MSVC)
+        if(NOT NET_SDK_CRT_DYNAMIC)
+            message(WARNING
+                "NET_SDK_SANITIZE=ON with MSVC requires the dynamic CRT: "
+                "reconfigure with -DNET_SDK_CRT_DYNAMIC=ON, otherwise ASAN will not link.")
+        endif()
+        # 第三方 libhv 为预编译静态库、未插桩，只覆盖 SDK 自身分配。
+        # 注意：MSVC ASAN 的 STL 注解会与未插桩静态库产生 LNK2038（annotate_string/
+        # annotate_vector），按官方建议在所有参与链接的工程里关闭注解，仍保留
+        # 堆/栈/全局变量的 ASAN 检查。
+        target_compile_options(net_sdk PRIVATE
+            /fsanitize=address /Zi
+            /D_DISABLE_STRING_ANNOTATION /D_DISABLE_VECTOR_ANNOTATION)
+        target_link_options(net_sdk PRIVATE /DEBUG /INFERASANLIBS)
+    else()
+        target_compile_options(net_sdk PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+        target_link_options(net_sdk PRIVATE -fsanitize=address)
+    endif()
 endif()
 
 # 发布自包含的头文件树：所有公共头（含 json.hpp）都在 net_sdk/ 目录下，

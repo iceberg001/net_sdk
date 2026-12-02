@@ -1,5 +1,6 @@
 #include "net_sdk/ThreadPool.h"
 #include "net_sdk/Logger.h"
+#include "net_sdk/NetStats.h"
 
 namespace net_sdk {
 
@@ -32,15 +33,24 @@ void ThreadPool::workerLoop() {
     }
 }
 
-void ThreadPool::submitVoid(std::function<void()> task) {
+bool ThreadPool::submitVoid(std::function<void()> task) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stopped_) {
-            throw std::runtime_error("ThreadPool is stopped");
+            NET_LOG_WARN("ThreadPool", "submit rejected: pool is stopped");
+            return false;
+        }
+        const int cap = maxQueueSize_.load();
+        if (cap > 0 && static_cast<int>(tasks_.size()) >= cap) {
+            rejectedTasks_.fetch_add(1);
+            NetStats::instance().rejected.fetch_add(1);
+            NET_LOG_WARN("ThreadPool", "submit rejected: queue full (" + std::to_string(cap) + ")");
+            return false;
         }
         tasks_.emplace(std::move(task));
     }
     condition_.notify_one();
+    return true;
 }
 
 void ThreadPool::shutdown() {
@@ -65,6 +75,14 @@ int ThreadPool::getThreadCount() const {
 int ThreadPool::getPendingTaskCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return static_cast<int>(tasks_.size());
+}
+
+void ThreadPool::setMaxQueueSize(int maxSize) {
+    maxQueueSize_.store(maxSize > 0 ? maxSize : 0);
+}
+
+uint64_t ThreadPool::getRejectedTaskCount() const {
+    return rejectedTasks_.load();
 }
 
 } // namespace net_sdk

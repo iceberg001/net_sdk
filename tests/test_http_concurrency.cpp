@@ -14,10 +14,13 @@
 #include <net_sdk/NetSdk.h>
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -89,6 +92,36 @@ private:
         int delayMs = 0;
         size_t pos = req.find("ms=");
         if (pos != std::string::npos) delayMs = std::atoi(req.c_str() + pos + 3);
+
+        // /file?size=N[&chunk=ms]：分块慢速下发大文件，用于验证流式下载 + 中途取消。
+        int fileSize = 0;
+        size_t sp = req.find("size=");
+        if (sp != std::string::npos) fileSize = std::atoi(req.c_str() + sp + 5);
+        if (fileSize > 0) {
+            int chunkDelayMs = 0;
+            size_t cp = req.find("chunk=");
+            if (cp != std::string::npos) chunkDelayMs = std::atoi(req.c_str() + cp + 6);
+
+            const std::string head =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                "Content-Length: " + std::to_string(fileSize) + "\r\n"
+                "Connection: close\r\n\r\n";
+            ::send(c, head.c_str(), static_cast<int>(head.size()), 0);
+
+            const int kChunk = 65536;
+            std::string piece(kChunk, 'A');
+            int sent = 0;
+            while (sent < fileSize) {
+                const int n = (std::min)(kChunk, fileSize - sent);
+                if (::send(c, piece.data(), n, 0) <= 0) break;
+                sent += n;
+                if (chunkDelayMs > 0) std::this_thread::sleep_for(milliseconds(chunkDelayMs));
+            }
+            closesocket(c);
+            return;
+        }
+
         if (delayMs > 0) std::this_thread::sleep_for(milliseconds(delayMs));
 
         const std::string body = "OK:" + std::to_string(delayMs);
@@ -239,6 +272,123 @@ int main() {
         std::this_thread::sleep_for(milliseconds(2400));
         testutil::check(col.count == 1,
                         "timeout: late network response discarded (still exactly one callback)");
+    }
+
+    // ---------- 5) 在途上限背压：超限请求立即 QueueFull，不排队堆积 ----------
+    {
+        http.setMaxPendingRequests(1);
+        Collector col(2);
+        HttpRequestConfig slow;
+        slow.url = base + "1500";
+        slow.method = "GET";
+        slow.timeoutMs = 5000;
+        http.requestAsync(slow, [&col](const NetResult& r) { col.put(0, r); });
+        std::this_thread::sleep_for(milliseconds(50));
+        const auto t0 = steady_clock::now();
+        std::atomic<long long> rejectMs{-1};
+        http.requestAsync(slow, [&col, &rejectMs, t0](const NetResult& r) {
+            if (r.code == NetErrorCode::QueueFull) {
+                rejectMs = duration_cast<milliseconds>(steady_clock::now() - t0).count();
+            }
+            col.put(1, r);
+        });
+        const bool got = col.waitFor(2, 6000);
+        testutil::check(got, "backpressure: both callbacks delivered");
+        testutil::check(col.results[1].code == NetErrorCode::QueueFull,
+                        "backpressure: over-limit request reported QueueFull");
+        testutil::check(rejectMs.load() >= 0 && rejectMs.load() < 400,
+                        "backpressure: rejection was immediate (elapsed=" +
+                        std::to_string(rejectMs.load()) + "ms)");
+        testutil::check(col.results[0].ok() && col.results[0].statusCode == 200,
+                        "backpressure: in-flight request still succeeded");
+        http.setMaxPendingRequests(512);
+    }
+
+    // ---------- 6) 错误码细化：拒绝连接不再一律报 ConnectFailed 之外的模糊错误 ----------
+    {
+        HttpRequestConfig cfg;
+        cfg.url = "http://127.0.0.1:1/refused";
+        cfg.method = "GET";
+        cfg.timeoutMs = 1500;
+        const NetResult r = http.requestSync(cfg);
+        testutil::check(!r.ok(), "errors: refused connection reported as failure");
+        testutil::check(r.code == NetErrorCode::ConnectFailed,
+                        "errors: refused connection mapped to ConnectFailed");
+        testutil::check(!r.message.empty(), "errors: failure carries human-readable message");
+    }
+
+    // ---------- 7) 流式下载：大文件真流式落盘，进度单调递增，完成后大小正确 ----------
+    const std::string dlDir =
+        std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\netsdk_dl_test";
+    {
+        DownloadConfig dc;
+        dc.url = base + "file?size=524288";
+        dc.downloadDir = dlDir;
+        dc.filename = "stream_ok.bin";
+        dc.timeoutMs = 8000;
+        std::atomic<int> progressCalls{0};
+        std::atomic<long long> lastProgress{-1};
+        std::atomic<bool> monotonic{true};
+        std::atomic<NetErrorCode> finalCode{NetErrorCode::UnknownError};
+        std::atomic<bool> done{false};
+        http.downloadAsync(
+            dc,
+            [&](const DownloadResult& r) {
+                finalCode = r.code;
+                done = true;
+            },
+            [&](int64_t downloaded, int64_t total) {
+                progressCalls.fetch_add(1);
+                long long prev = lastProgress.load();
+                if (downloaded < prev) monotonic = false;
+                lastProgress.store(downloaded);
+                (void)total;
+            });
+        for (int i = 0; i < 400 && !done.load(); ++i)
+            std::this_thread::sleep_for(milliseconds(10));
+        testutil::check(done.load(), "download: streamed download completed");
+        testutil::check(finalCode.load() == NetErrorCode::Ok, "download: result Ok");
+        std::ifstream f(dlDir + "\\stream_ok.bin", std::ios::binary | std::ios::ate);
+        testutil::check(f.good(), "download: file written to disk");
+        if (f.good()) testutil::check(static_cast<size_t>(f.tellg()) == 524288,
+                                      "download: file size matches Content-Length");
+        testutil::check(monotonic.load(), "download: progress values are monotonic");
+    }
+
+    // ---------- 8) 下载取消：cancel(downloadId) 生效，半成品文件被清理 ----------
+    {
+        DownloadConfig dc;
+        dc.url = base + "file?size=1048576&chunk=20";
+        dc.downloadDir = dlDir;
+        dc.filename = "stream_cancel.bin";
+        dc.timeoutMs = 8000;
+        const std::string path = dlDir + "\\stream_cancel.bin";
+        std::remove(path.c_str());
+        std::atomic<NetErrorCode> finalCode{NetErrorCode::UnknownError};
+        std::atomic<bool> done{false};
+        const uint64_t id = http.downloadAsync(dc, [&](const DownloadResult& r) {
+            finalCode = r.code;
+            done = true;
+        });
+        testutil::check(id > 0, "download-cancel: task id returned");
+        std::this_thread::sleep_for(milliseconds(150));
+        testutil::check(http.cancel(id), "download-cancel: cancel() found the download");
+        for (int i = 0; i < 400 && !done.load(); ++i)
+            std::this_thread::sleep_for(milliseconds(10));
+        testutil::check(done.load(), "download-cancel: callback delivered");
+        testutil::check(finalCode.load() == NetErrorCode::Canceled,
+                        "download-cancel: result code == Canceled");
+        std::ifstream f(path, std::ios::binary);
+        testutil::check(!f.good(), "download-cancel: partial file removed");
+    }
+
+    // ---------- 9) 指标可观测：NetStats 计数与真实流量一致 ----------
+    {
+        const NetStatsSnapshot s = sdk.getStats();
+        testutil::check(s.httpRequests > 0, "stats: httpRequests counted");
+        testutil::check(s.downloads >= 1, "stats: completed downloads counted");
+        testutil::check(s.httpBytesReceived > 0, "stats: received bytes counted");
+        testutil::check(s.rejected >= 1, "stats: backpressure rejections counted");
     }
 
     sdk.shutdown();

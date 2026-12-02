@@ -39,6 +39,9 @@
 #include <chrono>
 #include <sstream>
 #include <utility>
+#include <deque>
+#include <thread>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 
@@ -109,6 +112,21 @@ public:
     void setMaxFileCount(int count);
 
     /**
+     * @brief 开关异步文件日志（默认开启）
+     *
+     * 开启后写文件由后台线程批量完成：调用线程只做一次入队，不再每条日志
+     * flush + 求文件大小，高频网络日志下不会拖慢 IO 线程。
+     * 关闭后回到同步直写（便于崩溃时定位最后一条日志）。
+     */
+    void setAsyncFileOutput(bool enable);
+
+    /// 因队列满被丢弃的日志条数（背压指标）
+    uint64_t getDroppedLogCount() const;
+
+    /// 立即把队列中的日志刷盘（进程退出前可调用）
+    void flush();
+
+    /**
      * @brief 输出一条日志
      * @param level 日志级别
      * @param tag 日志标签（通常为模块名）
@@ -133,8 +151,14 @@ private:
     Logger& operator=(const Logger&) = delete;
 
     void rotateFileIfNeeded();
-    void writeToFile(const std::string& formattedMsg);
+    void writeToFile(const std::string& formattedMsg, bool flushNow = true);
     std::string formatMessage(LogLevel level, const std::string& tag, const std::string& message);
+
+    // ---- 异步写盘 ----
+    void writerLoop();
+    void enqueueForFile(const std::string& line);
+    void drainQueueToFile();   // 调用方持有 fileMutex_ 时不可调用
+    size_t fileSizeOnDisk(const std::string& path) const;
 
     // 由基础名生成带日期前缀的文件路径；index=0 为首个文件，>0 追加序号。
     std::string makeLogFilePath(int index) const;
@@ -154,6 +178,16 @@ private:
     std::mutex fileMutex_;
     std::mutex consoleMutex_;
     std::unique_ptr<std::ofstream> fileStream_;
+    size_t currentFileSize_ = 0;   // 当前日志文件已写字节数（受 fileMutex_ 保护）
+
+    // ---- 异步写盘队列（默认开启；队列有界，满时丢新并计数）----
+    std::atomic<bool> asyncFile_{true};
+    std::atomic<bool> writerStop_{false};
+    std::atomic<uint64_t> droppedLogs_{0};
+    std::mutex queueMutex_;
+    std::condition_variable queueCv_;
+    std::deque<std::string> queue_;
+    std::thread writerThread_;
 };
 
 /// @brief Trace 级别日志宏

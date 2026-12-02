@@ -50,8 +50,9 @@ public:
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
 
-    /// 提交无返回值任务（非模板版本）
-    void submitVoid(std::function<void()> task);
+    /// 提交无返回值任务（非模板版本）。
+    /// @return true=已入队；false=线程池已停止或队列已满（背压拒绝，不抛异常）
+    bool submitVoid(std::function<void()> task);
 
     /**
      * @brief 提交异步任务（模板版本，实现见 ThreadPool_impl.h）
@@ -77,6 +78,12 @@ public:
     /// 获取待执行任务数量
     int getPendingTaskCount() const;
 
+    /// 设置任务队列上限（0 = 无界）；默认 4096，超过后 submitVoid 返回 false
+    void setMaxQueueSize(int maxSize);
+
+    /// 被背压拒绝的任务总数
+    uint64_t getRejectedTaskCount() const;
+
 private:
     void workerLoop();
 
@@ -85,6 +92,8 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable condition_;
     std::atomic<bool> stopped_{false};
+    std::atomic<int> maxQueueSize_{4096};
+    std::atomic<uint64_t> rejectedTasks_{0};
     int threadCount_;
 };
 

@@ -107,6 +107,14 @@ bool NetSdk::isInitialized() const {
     return initialized_.load();
 }
 
+NetStatsSnapshot NetSdk::getStats() const {
+    return NetStats::instance().snapshot();
+}
+
+void NetSdk::resetStats() {
+    NetStats::instance().reset();
+}
+
 void NetSdk::ensureInitializedLocked() {
     if (!initialized_.load()) {
         initLocked(4, 4);

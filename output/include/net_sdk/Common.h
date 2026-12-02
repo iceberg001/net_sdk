@@ -45,6 +45,11 @@ enum class NetErrorCode {
     SqliteError = 13,      ///< SQLite 数据库错误
     Superseded = 14,       ///< 同 key 的更新请求到来，本请求被取代（旧请求立即回调，不再等待网络返回）
     Canceled = 15,         ///< 请求被显式取消
+    FrameTooLarge = 16,    ///< 单帧 / 分帧累积缓冲超过上限，连接已主动断开
+    HttpStatusError = 17,  ///< HTTP 返回 4xx/5xx（statusCode 与 body 有效）
+    QueueFull = 18,        ///< 异步队列 / 在途请求已达上限，请求被背压拒绝
+    ProtocolError = 19,    ///< 协议解析失败（响应格式非法、分帧器异常等）
+    ConnectTimeout = 20,   ///< 连接建立超时
     UnknownError = 99      ///< 未知错误
 };
 
@@ -107,15 +112,27 @@ struct HttpRequestConfig {
     std::map<std::string, std::string> headers; ///< 请求头部键值对
     std::string body;                           ///< 请求体内容
     int timeoutMs = 30000;                      ///< 超时时间（毫秒）
-    bool followRedirect = true;                 ///< 是否自动跟随重定向（已生效）
-    int maxRedirect = 5;                        ///< 最大重定向次数（底层 libhv 使用其内部默认上限，此值作为声明保留）
-    bool verifySsl = true;                      ///< 是否验证 SSL 证书（需带 SSL 的 libhv，见说明）
-    std::string caPath;                         ///< CA 证书路径（需带 SSL 的 libhv）
-    std::string certPath;                       ///< 客户端证书路径（需带 SSL 的 libhv）
-    std::string keyPath;                        ///< 客户端私钥路径（需带 SSL 的 libhv）
-    // 说明：随 SDK 发布的 libhv 已用 OpenSSL 1.1.1 重新编译（WITH_OPENSSL），
-    // HTTP/HTTPS 均可直接使用。若需开启对端证书校验，请在首次 HTTPS 请求之前调用
-    // HttpClient::configureSsl(verify, caFile, caPath) 配置全局 SSL_CTX。
+    bool followRedirect = true;                 ///< 是否自动跟随重定向
+    int maxResponseBytes = 0;                   ///< 响应体上限（字节，0 = 不限；超限返回 FrameTooLarge）
+
+    /// 网络层失败（连接失败 / DNS / 超时 / 连接被重置）自动重试次数，0 = 不重试。
+    /// 仅对幂等方法（GET / HEAD / OPTIONS / PUT / DELETE）生效；HTTP 4xx/5xx 不重试。
+    int retryCount = 0;
+    /// 首次重试退避（毫秒），之后按 2 倍指数递增，上限 5000ms。
+    int retryBackoffMs = 200;
+
+    // ---- 以下字段已废弃：SSL 校验是进程级全局配置，请使用
+    // HttpClient::configureSsl(verify, caFile, caPath)，单请求粒度不支持。保留仅为兼容旧代码。
+    [[deprecated("per-request SSL switch is not supported; use HttpClient::configureSsl()")]]
+    bool verifySsl = true;
+    [[deprecated("per-request CA path is not supported; use HttpClient::configureSsl()")]]
+    std::string caPath;
+    [[deprecated("client certificate (mTLS) is not supported yet")]]
+    std::string certPath;
+    [[deprecated("client certificate (mTLS) is not supported yet")]]
+    std::string keyPath;
+    [[deprecated("maxRedirect is not configurable; libhv uses its internal limit")]]
+    int maxRedirect = 5;
 };
 
 /**
@@ -127,14 +144,18 @@ struct TcpClientConfig {
     std::string host;                    ///< 目标主机地址
     int port = 0;                        ///< 目标端口
     int connectTimeoutMs = 10000;        ///< 连接超时时间（毫秒）
-    int readTimeoutMs = 30000;           ///< 读空闲超时（毫秒）；建议大于 sendRequest 的 timeoutMs
+    int readTimeoutMs = 30000;           ///< 读空闲超时（毫秒）；0 = 不启用；建议大于 sendRequest 的 timeoutMs
     int writeTimeoutMs = 30000;          ///< 写超时（毫秒，0 表示不启用）
     bool keepAlive = true;               ///< 保留字段：长连接（当前实现始终为长连接）
-    bool autoReconnect = false;          ///< 是否启用自动重连
-    int reconnectIntervalMs = 3000;      ///< 重连间隔时间（毫秒）
+    bool autoReconnect = false;          ///< 是否启用自动重连（首次连接失败同样会重试）
+    int reconnectIntervalMs = 3000;      ///< 重连基准间隔（毫秒），实际按指数退避 + 抖动
+    int reconnectMaxIntervalMs = 30000;  ///< 单次重连最大间隔上限（毫秒）
     int heartbeatIntervalMs = 0;         ///< 心跳间隔时间（毫秒，0 表示不发送心跳）
+    int heartbeatTimeoutMs = 0;          ///< 心跳判活超时（毫秒，0 = 自动取 3 倍间隔；超时视为链路已死）
     int maxRetryCount = 3;               ///< 最大连续重连次数（0 表示不限制；连接成功后清零）
     int maxPendingRequests = 256;        ///< 在途请求上限（背压）；达到上限时 sendRequest 返回 0
+    int maxQueuedSends = 256;            ///< 连接建立前可排队的原始发送帧数上限
+    int maxFrameBytes = 8 * 1024 * 1024; ///< 单帧最大字节数（0 = 不限）；超限断开连接，防内存型 DoS
 };
 
 /**
@@ -149,10 +170,19 @@ struct TcpServerConfig {
     int readTimeoutMs = 60000;           ///< 读空闲超时（毫秒，0 表示不启用）
     bool enableHeartbeat = false;        ///< 是否用心跳周期作为读空闲检测周期
     int heartbeatIntervalMs = 30;        ///< 心跳间隔时间（秒，enableHeartbeat=true 时覆盖 readTimeoutMs）
+    int maxFrameBytes = 8 * 1024 * 1024; ///< 单帧最大字节数（0 = 不限）；超限断开该连接
+    int maxConnections = 0;              ///< 最大并发连接数（0 = 不限）；超限的新连接直接关闭
 };
 
 /// TCP 消息接收回调函数类型（原始流式通道）
 using TcpMessageCallback = std::function<void(const std::string& data)>;
+/**
+ * @brief 带连接 ID 的服务端消息回调
+ *
+ * 服务端一条消息必须知道来自哪个连接，否则无法点对点应答。
+ * 设置该回调后优先级高于 TcpMessageCallback（后者仅用于"只做广播/统计"的旧用法）。
+ */
+using TcpServerMessageCallback = std::function<void(int connId, const std::string& data)>;
 /// TCP 连接状态变化回调函数类型（connId > 0 表示连接，connId < 0 表示断开）
 using TcpConnectionCallback = std::function<void(int connId)>;
 /// TCP 错误回调函数类型

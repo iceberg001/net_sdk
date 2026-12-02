@@ -15,6 +15,7 @@
 #include <memory>
 #include <vector>
 #include <atomic>
+#include <mutex>
 #include <functional>
 
 namespace net_sdk {
@@ -62,6 +63,8 @@ private:
     std::atomic<int> nextIndex_{0};
     void* loopsData_ = nullptr;
     std::vector<void*> loops_;
+    mutable std::mutex lifecycleMutex_;   // 串行化 start/stop，支持 stop 后重新 start
+    mutable std::mutex dataMutex_;        // 保护 loops_ / running_ 的读写，避免与 getNextLoop 竞争
 };
 
 } // namespace net_sdk

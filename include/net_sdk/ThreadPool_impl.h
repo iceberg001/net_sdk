@@ -33,6 +33,11 @@ auto ThreadPool::submit(F&& f, Args&&... args) {
         if (stopped_) {
             throw std::runtime_error("ThreadPool is stopped");
         }
+        const int cap = maxQueueSize_.load();
+        if (cap > 0 && static_cast<int>(tasks_.size()) >= cap) {
+            rejectedTasks_.fetch_add(1);
+            throw std::runtime_error("ThreadPool queue is full");
+        }
         tasks_.emplace([task]() { (*task)(); });
     }
     condition_.notify_one();

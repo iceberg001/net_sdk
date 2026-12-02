@@ -22,7 +22,7 @@
 namespace net_sdk {
 
 template<typename F, typename... Args>
-auto ThreadPool::submit(F&& f, Args&&... args) -> std::future<std::invoke_result_t<F, Args...>> {
+auto ThreadPool::submit(F&& f, Args&&... args) {
     using ReturnType = std::invoke_result_t<F, Args...>;
     auto task = std::make_shared<std::packaged_task<ReturnType()>>(
         std::bind(std::forward<F>(f), std::forward<Args>(args)...)
@@ -32,6 +32,11 @@ auto ThreadPool::submit(F&& f, Args&&... args) -> std::future<std::invoke_result
         std::lock_guard<std::mutex> lock(mutex_);
         if (stopped_) {
             throw std::runtime_error("ThreadPool is stopped");
+        }
+        const int cap = maxQueueSize_.load();
+        if (cap > 0 && static_cast<int>(tasks_.size()) >= cap) {
+            rejectedTasks_.fetch_add(1);
+            throw std::runtime_error("ThreadPool queue is full");
         }
         tasks_.emplace([task]() { (*task)(); });
     }

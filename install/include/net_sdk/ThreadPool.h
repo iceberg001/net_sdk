@@ -26,9 +26,6 @@
 #include <condition_variable>
 #include <functional>
 #include <atomic>
-#include <future>
-#include <type_traits>
-#include <stdexcept>
 
 namespace net_sdk {
 
@@ -53,11 +50,16 @@ public:
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
 
-    /// 提交无返回值任务（非模板版本，避免模板递归深度问题）
-    void submitVoid(std::function<void()> task);
+    /// 提交无返回值任务（非模板版本）。
+    /// @return true=已入队；false=线程池已停止或队列已满（背压拒绝，不抛异常）
+    bool submitVoid(std::function<void()> task);
 
     /**
      * @brief 提交异步任务（模板版本，实现见 ThreadPool_impl.h）
+     *
+     * 返回类型通过 auto 推导，定义在 ThreadPool_impl.h 中。
+     * 只有包含 ThreadPool_impl.h 的翻译单元才能调用此方法。
+     *
      * @tparam F 可调用对象类型
      * @tparam Args 参数类型
      * @param f 可调用对象
@@ -65,7 +67,7 @@ public:
      * @return std::future 包装的任务返回值
      */
     template<typename F, typename... Args>
-    auto submit(F&& f, Args&&... args) -> std::future<std::invoke_result_t<F, Args...>>;
+    auto submit(F&& f, Args&&... args);
 
     /// 关闭线程池，停止接收新任务并等待所有任务完成
     void shutdown();
@@ -76,6 +78,12 @@ public:
     /// 获取待执行任务数量
     int getPendingTaskCount() const;
 
+    /// 设置任务队列上限（0 = 无界）；默认 4096，超过后 submitVoid 返回 false
+    void setMaxQueueSize(int maxSize);
+
+    /// 被背压拒绝的任务总数
+    uint64_t getRejectedTaskCount() const;
+
 private:
     void workerLoop();
 
@@ -84,6 +92,8 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable condition_;
     std::atomic<bool> stopped_{false};
+    std::atomic<int> maxQueueSize_{4096};
+    std::atomic<uint64_t> rejectedTasks_{0};
     int threadCount_;
 };
 

@@ -4,6 +4,7 @@
 #include <ctime>
 #include <sstream>
 #include <cstdio>
+#include <functional>
 #include <sys/stat.h>
 
 #ifdef _WIN32
@@ -26,10 +27,19 @@ Logger& Logger::getInstance() {
 
 Logger::Logger() {
     fileStream_ = std::make_unique<std::ofstream>();
+    // 后台批量写盘线程：默认开启。即使宿主从不显式关闭，也只在进程退出时随进程结束。
+    writerThread_ = std::thread([this]() { writerLoop(); });
 }
 
 Logger::~Logger() {
+    {
+        std::lock_guard<std::mutex> lk(queueMutex_);
+        writerStop_.store(true);
+    }
+    queueCv_.notify_all();
+    if (writerThread_.joinable()) writerThread_.join();
     if (fileStream_ && fileStream_->is_open()) {
+        fileStream_->flush();
         fileStream_->close();
     }
 }
@@ -107,8 +117,10 @@ std::string Logger::makeLogFilePath(int index) const {
 }
 
 void Logger::setFileOutput(bool enable, const std::string& filePath) {
+    flush();   // 先把异步队列清空，避免旧文件日志串到新文件
     std::lock_guard<std::mutex> lock(fileMutex_);
     if (fileStream_ && fileStream_->is_open()) {
+        fileStream_->flush();
         fileStream_->close();
     }
 
@@ -122,6 +134,9 @@ void Logger::setFileOutput(bool enable, const std::string& filePath) {
         }
         filePath_ = makeLogFilePath(currentFileIndex_);
         fileStream_->open(filePath_, std::ios::app);
+        currentFileSize_ = fileSizeOnDisk(filePath_);
+    } else {
+        currentFileSize_ = 0;
     }
 
     fileOutput_.store(enable);
@@ -164,6 +179,8 @@ std::string Logger::formatMessage(LogLevel level, const std::string& tag, const 
     oss << "." << std::setfill('0') << std::setw(3) << ms.count();
     oss << " [" << levelToString(level) << "]";
     oss << " [" << tag << "]";
+    // 线程标识：多线程下定位“这条日志来自哪个线程”必需（截断为 16bit 便于阅读）
+    oss << " [T" << (std::hash<std::thread::id>{}(std::this_thread::get_id()) & 0xffff) << "]";
     oss << " " << message;
     return oss.str();
 }
@@ -187,24 +204,106 @@ void Logger::rotateFileIfNeeded() {
     currentFileIndex_ = nextIndex;
     filePath_ = makeLogFilePath(currentFileIndex_);
     fileStream_->open(filePath_, std::ios::app);
+    currentFileSize_ = 0;
 }
 
-void Logger::writeToFile(const std::string& formattedMsg) {
+void Logger::writeToFile(const std::string& formattedMsg, bool flushNow) {
     if (!fileOutput_.load()) return;
 
     std::lock_guard<std::mutex> lock(fileMutex_);
     if (!fileStream_ || !fileStream_->is_open()) {
         fileStream_->open(filePath_, std::ios::app);
         if (!fileStream_->is_open()) return;
+        currentFileSize_ = fileSizeOnDisk(filePath_);
     }
 
-    *fileStream_ << formattedMsg << std::endl;
-    fileStream_->flush();
+    *fileStream_ << formattedMsg << '\n';
+    currentFileSize_ += formattedMsg.size() + 1;
+    if (flushNow) fileStream_->flush();   // 同步模式保留逐条刷盘（崩溃时最后一条可查）
 
-    fileStream_->seekp(0, std::ios::end);
-    std::streampos size = fileStream_->tellp();
-    if (static_cast<size_t>(size) > maxFileSize_.load()) {
+    if (currentFileSize_ > maxFileSize_.load()) {
         rotateFileIfNeeded();
+    }
+}
+
+size_t Logger::fileSizeOnDisk(const std::string& path) const {
+#ifdef _WIN32
+    struct _stat64 st{};
+    if (_stat64(path.c_str(), &st) == 0 && st.st_size > 0) {
+        return static_cast<size_t>(st.st_size);
+    }
+#else
+    struct stat st{};
+    if (stat(path.c_str(), &st) == 0 && st.st_size > 0) {
+        return static_cast<size_t>(st.st_size);
+    }
+#endif
+    return 0;
+}
+
+void Logger::setAsyncFileOutput(bool enable) {
+    asyncFile_.store(enable);
+    if (!enable) {
+        // 切回同步前把已排队的日志写完，保证不丢
+        flush();
+    }
+}
+
+uint64_t Logger::getDroppedLogCount() const {
+    return droppedLogs_.load();
+}
+
+void Logger::flush() {
+    std::deque<std::string> batch;
+    {
+        std::lock_guard<std::mutex> lk(queueMutex_);
+        batch.swap(queue_);
+    }
+    for (auto& line : batch) {
+        writeToFile(line, false);
+    }
+    std::lock_guard<std::mutex> fl(fileMutex_);
+    if (fileStream_ && fileStream_->is_open()) fileStream_->flush();
+}
+
+void Logger::enqueueForFile(const std::string& line) {
+    {
+        std::lock_guard<std::mutex> lk(queueMutex_);
+        // 有界队列：磁盘/IO 跟不上时丢新日志并计数，绝不无限吃内存。
+        if (queue_.size() >= 8192) {
+            droppedLogs_.fetch_add(1);
+            return;
+        }
+        queue_.push_back(line);
+    }
+    queueCv_.notify_one();
+}
+
+void Logger::writerLoop() {
+    std::unique_lock<std::mutex> lk(queueMutex_);
+    while (!writerStop_.load()) {
+        queueCv_.wait_for(lk, std::chrono::milliseconds(200), [this]() {
+            return writerStop_.load() || !queue_.empty();
+        });
+        std::deque<std::string> batch;
+        batch.swap(queue_);
+        lk.unlock();
+        if (!batch.empty()) {
+            // 批量写 + 每批只 flush 一次（默认 200ms 一批），避免每行一次磁盘同步。
+            for (auto& line : batch) writeToFile(line, false);
+            std::lock_guard<std::mutex> fl(fileMutex_);
+            if (fileStream_ && fileStream_->is_open()) fileStream_->flush();
+        }
+        lk.lock();
+    }
+    // 退出前把剩余日志写完
+    std::deque<std::string> rest;
+    rest.swap(queue_);
+    lk.unlock();
+    for (auto& line : rest) writeToFile(line, false);
+    {
+        std::lock_guard<std::mutex> fl(fileMutex_);
+        if (fileStream_ && fileStream_->is_open()) fileStream_->flush();
     }
 }
 
@@ -244,7 +343,10 @@ void Logger::log(LogLevel level, const std::string& tag, const std::string& mess
 #endif
     }
 
-    writeToFile(formatted);
+    if (fileOutput_.load()) {
+        if (asyncFile_.load()) enqueueForFile(formatted);
+        else writeToFile(formatted, true);
+    }
 }
 
 void Logger::trace(const std::string& tag, const std::string& message) { log(LogLevel::Trace, tag, message); }
